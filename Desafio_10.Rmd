@@ -1,0 +1,562 @@
+---
+title: "DESAFÍO FINAL UNO (2026) - ¿CONVIENE VISITAR A LOS QUE NADIE VISITA?"
+author: "María Cecilia Orellana, María Gabriela Orellana, Franco García"
+
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+options(OutDec = ",")   # coma decimal en tablas y texto
+```
+
+
+**La pregunta.** El laboratorio A piensa sumar 5 representantes para visitar a 1.000 ginecólogos y obstetras que hoy nadie visita. Hay que estimar **cuántas recetas más por año** ganaría y **a quiénes** visitar.
+
+
+# 1. Grafo causal (DAG)
+
+El laboratorio **elige** a quién visitar. Por eso comparar visitados con no visitados mezcla el efecto de la visita con el tipo de médico.
+
+* **Volumen de recetas:** el laboratorio arma las listas empezando por los que más recetan.
+* **Perfil** (matrícula, especialidad, si recetaba antes): puede influir en la lista y en cómo evoluciona lo que receta.
+* **Afinidad por las marcas de A**: a quien ya le gustan es más probable visitarlo, y receta más A aunque no lo visiten.
+* **Mercado y mes:** cambios que les pasan a todos.
+
+
+```{r dag_causal, fig.width=10, fig.height=5}
+library(ggplot2)
+
+# Posición de cada nodo del dibujo
+nodos <- data.frame(
+  id     = c("vol", "perfil", "afin", "visita", "recetas", "mes"),
+  nombre = c("Volumen de recetas", "Perfil del médico\n(matrícula, especialidad)",
+             "Afinidad por A\n(NO está en los datos)", "Visita médica\n(estar en la lista)",
+             "Share y recetas de A", "Mercado / mes"),
+  x      = c(0, 3, 6, 1.2, 4.8, 7.2),
+  y      = c(3, 3, 3, 1, 1, 1),
+  rol    = c("Confusor", "Confusor", "No observado", "Tratamiento", "Resultado", "Temporal")
+)
+
+# Cada fila es una flecha: de qué nodo sale y a cuál llega
+flechas <- data.frame(
+  de = c("vol", "vol", "perfil", "perfil", "afin", "afin", "visita", "mes"),
+  a  = c("visita", "recetas", "visita", "recetas", "visita", "recetas", "recetas", "recetas")
+)
+i <- match(flechas$de, nodos$id)
+j <- match(flechas$a,  nodos$id)
+dx <- nodos$x[j] - nodos$x[i]
+dy <- nodos$y[j] - nodos$y[i]
+# Se recortan las puntas para que la flecha no quede tapada por las cajas
+ini <- ifelse(dy == 0, 0.30, 0.14)
+fin <- ifelse(dy == 0, 0.68, 0.86)
+flechas$x    <- nodos$x[i] + ini * dx
+flechas$y    <- nodos$y[i] + ini * dy
+flechas$xend <- nodos$x[i] + fin * dx
+flechas$yend <- nodos$y[i] + fin * dy
+flechas$tipo <- ifelse(flechas$de == "afin", "dashed", "solid")
+
+ggplot() +
+  geom_segment(data = flechas, aes(x = x, y = y, xend = xend, yend = yend, linetype = tipo),
+               arrow = arrow(length = unit(0.22, "cm"), type = "closed"), color = "grey35") +
+  geom_label(data = nodos, aes(x = x, y = y, label = nombre, fill = rol),
+             color = "white", fontface = "bold", size = 3.3, label.padding = unit(0.5, "lines")) +
+  annotate("text", x = 3, y = 0.75, label = "efecto que queremos medir\n(vía marcas promocionadas)", size = 3) +
+  scale_linetype_identity() +
+  scale_fill_manual(values = c("Confusor" = "#d95f02", "No observado" = "#999999",
+                               "Tratamiento" = "#1f78b4", "Resultado" = "#6a3d9a",
+                               "Temporal" = "#555555")) +
+  coord_cartesian(xlim = c(-0.8, 8), ylim = c(0.5, 3.4)) +
+  theme_void() + theme(legend.position = "bottom")
+```
+
+
+* La afinidad no se puede medir, pero si es **estable en el tiempo**, al restar "después menos antes" se cancela.
+* El volumen y el perfil están en los datos y pueden hacer que los grupos **cambien distinto**: por eso emparejamos.
+
+
+# 2. Carga de datos y armado de las tablas
+
+```{r carga_y_panel}
+library(dplyr)
+library(tidyr)
+library(readr)
+library(sandwich)
+library(lmtest)
+
+
+carpeta <- c("datos", "../datos")[dir.exists(c("datos", "../datos"))][1]
+stopifnot("No se encontró la carpeta datos" = !is.na(carpeta))
+
+medicos <- read_csv(file.path(carpeta, "medicos.csv"), show_col_types = FALSE)
+recetas <- read_csv(file.path(carpeta, "recetas.csv.gz"), show_col_types = FALSE)
+marcas  <- read_csv(file.path(carpeta, "marcas.csv"), show_col_types = FALSE)
+visitas <- read_csv(file.path(carpeta, "visitas.csv"), show_col_types = FALSE)
+
+# Controles de integridad: si alguno falla, el informe se detiene
+stopifnot(
+  !anyDuplicated(medicos$id_medico),
+  !anyDuplicated(recetas[, c("id_medico", "mes", "marca")]),
+  all(recetas$id_medico %in% medicos$id_medico),
+  all(recetas$marca %in% marcas$marca),
+  all(recetas$mes %in% 1:32)
+)
+
+# Resumen mensual por médico
+recetas_mes <- recetas %>%
+  left_join(marcas, by = "marca") %>%
+  group_by(id_medico, mes) %>%
+  summarise(
+    recetas_total     = sum(recetas),
+    recetas_A         = sum(recetas[laboratorio == "A"]),
+    recetas_A_promo   = sum(recetas[laboratorio == "A" & promocionada_en_visita == "si"]),
+    recetas_A_nopromo = sum(recetas[laboratorio == "A" & promocionada_en_visita == "no"]),
+    .groups = "drop"
+  )
+
+# Panel: una fila por médico y mes (1 a 32)
+panel <- expand_grid(id_medico = medicos$id_medico, mes = 1:32) %>%
+  left_join(recetas_mes, by = c("id_medico", "mes")) %>%
+  mutate(across(starts_with("recetas_"), ~replace_na(., 0))) %>%
+  left_join(medicos, by = "id_medico") %>%
+  mutate(es_gine_obs = especialidad %in% c("ginecología", "obstetricia"))
+
+# Trayectoria de cada médico en los tres cortes
+en_lista <- visitas %>%
+  distinct(corte, id_medico) %>%
+  mutate(v = 1L) %>%
+  pivot_wider(names_from = corte, values_from = v, values_fill = 0L)
+
+trayectorias <- medicos %>%
+  left_join(en_lista, by = "id_medico") %>%
+  mutate(across(c(A, B, C), ~replace_na(., 0L)),
+         historia = paste0(A, B, C),
+         es_gine_obs = especialidad %in% c("ginecología", "obstetricia"))
+
+gine <- trayectorias %>% filter(es_gine_obs)
+n_gine   <- nrow(gine)
+n_sin_C  <- sum(gine$C == 0)
+stopifnot(n_gine == 5828, n_sin_C == 2955)   # cifras de la guía (si falla, revisar la codificación UTF-8)
+
+gine %>% count(historia, sort = TRUE) %>%
+  knitr::kable(caption = "Trayectorias de visita en ginecología y obstetricia")
+```
+
+Hay `r n_gine` ginecólogos y obstetras, y `r n_sin_C` no estaban en ninguna lista en el corte C.
+
+# 3. Estimación del efecto
+
+## 3.1 A quién comparamos con quién
+
+* **Tratados:** `011`. **Controles:** `000`.
+* **Antes:** meses 1 a 8. **Después:** meses 25 a 32.
+* **Cuándo empezaron las visitas:** no se sabe el mes exacto. Las listas solo se ven en los cortes (meses 8, 24 y 32), así que los `011` entraron en algún momento entre el mes 8 y el 24.
+* **Parecidos:** se arman casilleros combinando **categoría de volumen** (1 = el 20 % que más receta, calculada con los meses 1 a 8) y **quintil de matrícula** (0 = sin matrícula nacional).
+
+La cuenta se hace dentro de cada casillero y después se promedia, dando más peso a los casilleros con más médicos tratados. El share de un grupo es *recetas de A del grupo / recetas totales del grupo*, así un médico con 1 receta no pesa igual que uno con 100.
+
+El intervalo de confianza se calcula por *bootstrap*: se vuelven a sortear los médicos 1.000 veces y se mira entre qué valores cae el 95 % de los resultados.
+
+```{r funcion_did}
+set.seed(2026)   # para que el sorteo dé siempre lo mismo
+
+# Matrices médico x mes (filas = ginecólogos y obstetras, columnas = meses 1 a 32)
+panel_g <- panel %>% filter(es_gine_obs) %>% arrange(match(id_medico, gine$id_medico), mes)
+# (convertimos el panel en una grilla para poder sumar rangos de meses rápido)
+matriz <- function(v) matrix(panel_g[[v]], nrow = n_gine, ncol = 32, byrow = TRUE)
+M_total <- matriz("recetas_total")
+M <- list(A       = matriz("recetas_A"),
+          promo   = matriz("recetas_A_promo"),
+          nopromo = matriz("recetas_A_nopromo"))
+
+# Categoría de volumen (meses 1-8): 1 = los que más recetan, 5 = los que menos
+orden <- rank(rowSums(M_total[, 1:8]), ties.method = "first")
+gine$categoria <- 6 - cut(orden, quantile(orden, seq(0, 1, 0.2)), include.lowest = TRUE, labels = FALSE)
+gine$matricula <- replace_na(gine$quintil_matricula, 0)
+casillero <- paste(gine$categoria, gine$matricula)
+
+# Diferencia en diferencias
+#   resultado : "A", "promo" o "nopromo"
+#   emparejar : TRUE = comparar dentro de casilleros
+#   pesado    : TRUE = share del grupo (pesa por recetas); FALSE = promedio por médico
+did <- function(resultado = "A", tratado = "011", control = "000",
+                antes = 1:8, despues = 25:32, emparejar = TRUE, pesado = TRUE,
+                filtro = TRUE, B = 1000) {
+  # Para cada médico: recetas del resultado (a) y totales (t), antes (0) y después (1)
+  a0 <- rowSums(M[[resultado]][, antes, drop = FALSE]);   t0 <- rowSums(M_total[, antes, drop = FALSE])
+  a1 <- rowSums(M[[resultado]][, despues, drop = FALSE]); t1 <- rowSums(M_total[, despues, drop = FALSE])
+
+  # Solo médicos de los dos grupos que recetaron antes Y después
+  usar <- gine$historia %in% c(tratado, control) & t0 > 0 & t1 > 0 & filtro
+  es_tr <- gine$historia[usar] == tratado
+  cas <- if (emparejar) as.integer(factor(casillero[usar])) else rep(1L, sum(usar))
+  K <- max(cas)
+  grupo <- cas + K * es_tr                       # casillero x (control / tratado)
+  # Una fila por médico; la 5ª columna es su cambio de share y la 6ª sirve para contar médicos
+  datos <- cbind(a0[usar], t0[usar], a1[usar], t1[usar], a1[usar] / t1[usar] - a0[usar] / t0[usar], 1)
+
+  calcular <- function(w) {                      # w = cuántas veces entra cada médico
+    s <- matrix(0, 2 * K, 6)
+    r <- rowsum(datos * w, grupo)               # suma por casillero y grupo
+    s[as.integer(rownames(r)), ] <- r
+    cambio <- if (pesado) s[, 3] / s[, 4] - s[, 1] / s[, 2] else s[, 5] / s[, 6]
+    dif <- cambio[K + 1:K] - cambio[1:K]         # tratados menos controles
+    peso <- s[K + 1:K, 6]
+    ok <- is.finite(dif) & peso > 0              # descarta casilleros sin alguno de los dos grupos
+    100 * sum(dif[ok] * peso[ok]) / sum(peso[ok])
+  }
+
+  # Bootstrap: sortear médicos con reposición B veces y repetir la cuenta
+  n <- sum(usar)
+  sorteos <- replicate(B, calcular(tabulate(sample.int(n, n, replace = TRUE), nbins = n)))
+  data.frame(efecto = calcular(rep(1, n)),
+             ic_bajo = unname(quantile(sorteos, 0.025)),
+             ic_alto = unname(quantile(sorteos, 0.975)),
+             tratados = sum(es_tr), controles = sum(!es_tr))
+}
+```
+
+## 3.2 Resultado principal y sensibilidad
+
+Calcula el efecto con la cuenta principal y lo repite de otras formas para ver cuánto cambia el número. La última fila es una regresión sobre filas médico-mes, sin emparejar.
+
+```{r estimacion}
+principal <- did("A")   # cuenta principal: share de A, emparejado y pesado por recetas
+
+# Otra cuenta posible: regresión sobre filas médico-mes, sin emparejar
+df_mm <- panel %>%
+  filter(es_gine_obs, recetas_total > 0, mes %in% c(1:8, 25:32)) %>%
+  inner_join(trayectorias %>% select(id_medico, historia), by = "id_medico") %>%
+  filter(historia %in% c("000", "011")) %>%
+  mutate(share_A = recetas_A / recetas_total,
+         tratado = as.integer(historia == "011"), post = as.integer(mes >= 25))
+# Los errores se agrupan por médico porque cada médico aporta varias filas
+mod_mm <- lm(share_A ~ tratado * post + factor(mes), data = df_mm)
+b_mm  <- 100 * coef(mod_mm)[["tratado:post"]]
+se_mm <- 100 * sqrt(vcovCL(mod_mm, cluster = ~id_medico)["tratado:post", "tratado:post"])
+
+sensibilidad <- bind_rows(
+  cbind(cuenta = "PRINCIPAL: emparejado y pesado por recetas", principal),
+  cbind(cuenta = "Emparejado, promedio por médico", did("A", pesado = FALSE)),
+  cbind(cuenta = "Sin emparejar, pesado por recetas", did("A", emparejar = FALSE)),
+  cbind(cuenta = "Sin emparejar, promedio por médico", did("A", emparejar = FALSE, pesado = FALSE)),
+  cbind(cuenta = "Emparejado, solo categorías 1 a 3", did("A", filtro = gine$categoria <= 3)),
+  data.frame(cuenta = "Regresión médico-mes, sin emparejar", efecto = b_mm,
+             ic_bajo = b_mm - 1.96 * se_mm, ic_alto = b_mm + 1.96 * se_mm,
+             tratados = NA, controles = NA)
+)
+knitr::kable(sensibilidad, digits = 2, row.names = FALSE,
+             caption = "Efecto sobre el share de A, en puntos (IC 95 %)")
+efecto_promo <- did("promo")
+```
+
+El efecto principal es **+`r round(principal$efecto, 2)` puntos** de share de A (IC 95 %: `r round(principal$ic_bajo, 2)` a `r round(principal$ic_alto, 2)`). En las marcas promocionadas es +`r round(efecto_promo$efecto, 2)` puntos. Para contar recetas usamos el **share total de A**, porque si una marca propia le quita recetas a otra, el laboratorio no gana esas recetas.
+
+El signo es positivo en todas las cuentas, pero el tamaño cambia según cómo se calcule.
+
+### Médicos que quedan afuera de la cuenta
+
+Para calcular un share antes y después hace falta que el médico tenga recetas en los dos períodos. En esta parte contamos cuántos médicos de cada grupo cumplen esa condición y por qué quedan afuera los demás.
+
+```{r excluidos}
+t_antes   <- rowSums(M_total[, 1:8])
+t_despues <- rowSums(M_total[, 25:32])
+excluidos <- tibble(grupo = gine$historia, antes = t_antes > 0, despues = t_despues > 0) %>%
+  filter(grupo %in% c("011", "000")) %>%
+  group_by(grupo) %>%
+  summarise(disponibles = n(),
+            incluidos = sum(antes & despues),
+            excluidos = sum(!(antes & despues)),
+            solo_sin_antes = sum(!antes & despues),
+            solo_sin_despues = sum(antes & !despues),
+            sin_ninguno = sum(!antes & !despues),
+            pct_excluidos = round(100 * mean(!(antes & despues)), 1))
+knitr::kable(excluidos, caption = "Médicos incluidos y excluidos de la estimación")
+stopifnot(excluidos$incluidos[excluidos$grupo == "011"] == principal$tratados,
+          excluidos$incluidos[excluidos$grupo == "000"] == principal$controles)
+```
+
+Se excluye una proporción mayor entre los nunca visitados que entre los incorporados. Por eso el efecto vale para **médicos con recetas en los dos períodos**, no necesariamente para todos. Además, la condición mira lo que pasa **después**, que la propia visita podría cambiar, y eso puede sesgar el resultado. En la sección 4.4 se prueba una cuenta que no excluye a nadie.
+
+## 3.3 A qué 1.000 médicos visitar
+
+Tomamos a los médicos sin visita en el corte C, miramos sus últimos 12 meses (21 a 32) y los ordenamos por `recetas totales × (1 - share de A)`, es decir, **recetas que hoy no van a A**. Guarda los 1.000 primeros en un CSV.
+
+```{r seleccion}
+base_12m <- panel %>%
+  filter(es_gine_obs, mes %in% 21:32) %>%
+  group_by(id_medico) %>%
+  summarise(recetas_total_12m = sum(recetas_total),
+            recetas_A_12m = sum(recetas_A),
+            share_A_12m = if_else(recetas_total_12m > 0, recetas_A_12m / recetas_total_12m, 0),
+            .groups = "drop")
+
+candidatos <- trayectorias %>%
+  filter(es_gine_obs, C == 0) %>%
+  left_join(base_12m, by = "id_medico") %>%
+  mutate(score_potencial = recetas_total_12m * (1 - share_A_12m))
+
+top_1000_medicos <- candidatos %>%
+  arrange(desc(score_potencial), desc(recetas_total_12m)) %>%
+  slice_head(n = 1000)
+
+# Controles sobre la lista
+stopifnot(nrow(top_1000_medicos) == 1000,
+          !anyDuplicated(top_1000_medicos$id_medico),
+          all(top_1000_medicos$C == 0))
+
+write_csv(top_1000_medicos, "top_1000_ginecologos_recomendados.csv")
+
+# Comparación con el criterio alternativo: ordenar solo por volumen
+top_volumen <- candidatos %>% arrange(desc(recetas_total_12m)) %>% slice_head(n = 1000)
+coinciden  <- length(intersect(top_1000_medicos$id_medico, top_volumen$id_medico))
+ya_visitados <- sum(top_1000_medicos$historia != "000")
+vol_1000 <- sum(top_1000_medicos$recetas_total_12m)
+conc_100 <- sum(sort(top_1000_medicos$recetas_total_12m, decreasing = TRUE)[1:100]) / vol_1000
+
+top_1000_medicos %>%
+  select(id_medico, especialidad, quintil_matricula, recetaba_antes, historia,
+         recetas_total_12m, share_A_12m, score_potencial) %>%
+  head(10) %>%
+  knitr::kable(digits = 3, caption = "Primeros 10 de la lista recomendada")
+```
+
+* La lista coincide en **`r coinciden` de 1.000** con la que saldría de ordenar solo por volumen 
+* **`r ya_visitados`** de los elegidos ya habían estado en alguna lista antes; el efecto se midió en médicos que nunca habían estado.
+* 100 médicos concentran el `r round(100 * conc_100)` % del volumen de la lista.
+
+## 3.4 ¿Se parecen los elegidos al grupo con el que medimos?
+
+Comparamos los 1.000 elegidos con los médicos `011` que **efectivamente entraron en la estimación**, usando los meses 1 a 8, antes de que a estos últimos los empezaran a visitar.
+
+```{r trasladabilidad}
+perfil <- function(usar, nombre) {
+  g <- gine[usar, ]
+  t8 <- rowSums(M_total[usar, 1:8, drop = FALSE]); a8 <- rowSums(M$A[usar, 1:8, drop = FALSE])
+  tibble(grupo = nombre, medicos = nrow(g),
+         recetas_media = mean(t8), recetas_mediana = median(t8),
+         share_A = sum(a8) / sum(t8),
+         recetaba_antes = mean(g$recetaba_antes == "si"),
+         quintil_matricula = mean(g$quintil_matricula, na.rm = TRUE),
+         sin_recetas = mean(t8 == 0))
+}
+usados_011 <- gine$historia == "011" & rowSums(M_total[, 1:8]) > 0 & rowSums(M_total[, 25:32]) > 0
+stopifnot(sum(usados_011) == principal$tratados)
+comparacion <- bind_rows(
+  perfil(gine$id_medico %in% top_1000_medicos$id_medico, "Top 1.000 elegidos"),
+  perfil(usados_011, "011 usados para medir")
+)
+knitr::kable(comparacion, digits = 2, caption = "Perfil en los meses 1 a 8 (quintil de matrícula: 1 = la más antigua)")
+```
+
+Antes de las visitas, los elegidos **recetaban bastante menos** que los médicos con los que se midió (`r round(comparacion$recetas_media[1])` contra `r round(comparacion$recetas_media[2])` recetas en 8 meses, en promedio) y el `r round(100 * comparacion$sin_recetas[1])` % no tenía ninguna receta. El share de A y la proporción que ya recetaba antes son parecidos, y sus matrículas son algo más antiguas. Además, `r ya_visitados` elegidos ya habían estado en alguna lista. Suponer que responderán igual es un **supuesto** que la proyección necesita y que con estos datos no se puede comprobar.
+
+## 3.5 De puntos de share a recetas por año
+
+Multiplica el efecto por las recetas anuales de los 1.000 elegidos. El archivo registra entre 20 y 25 de cada 100 recetas reales, así que el mercado es entre 4 y 5 veces mayor.
+
+```{r ganancia}
+tabla_ganancia <- tibble::tibble(
+  Escenario = c("Recetas del archivo", "Mercado (factor x4)", "Mercado (factor x5)"),
+  factor = c(1, 4, 5)
+) %>%
+  mutate(Estimacion_anual = round(principal$efecto  / 100 * vol_1000 * factor),
+         IC_95_inferior   = round(principal$ic_bajo / 100 * vol_1000 * factor),
+         IC_95_superior   = round(principal$ic_alto / 100 * vol_1000 * factor)) %>%
+  select(-factor)
+knitr::kable(tabla_ganancia, format.args = list(big.mark = "."),
+             caption = "Recetas adicionales por año de A (base: meses 21 a 32)")
+
+num <- function(x) format(round(x), big.mark = ".", trim = TRUE)
+```
+
+**Respuesta 1:** unas **`r num(tabla_ganancia$Estimacion_anual[1])` recetas más por año en el archivo** (IC 95 %: `r num(tabla_ganancia$IC_95_inferior[1])` a `r num(tabla_ganancia$IC_95_superior[1])`), o entre **`r num(tabla_ganancia$Estimacion_anual[2])` y `r num(tabla_ganancia$Estimacion_anual[3])` en el mercado**.
+
+**Respuesta 2:** los 1.000 médicos de `top_1000_ginecologos_recomendados.csv`.
+
+Las recetas adicionales son una **proyección**, no un aumento observado, y hay dos rangos que significan cosas distintas:
+
+* el **intervalo de confianza** es la incertidumbre estadística del efecto, si se cumplen los supuestos;
+* los **factores x4 y x5** son escenarios sobre qué parte del mercado registra el archivo.
+
+Ninguno incluye la incertidumbre sobre las recetas futuras ni sobre la respuesta de los médicos elegidos.
+
+**Qué pasa si los elegidos responden menos.** El bloque siguiente repite la proyección suponiendo que logran solo una parte del efecto medido. Son **escenarios para decidir**, no estimaciones: los datos no dicen cuál es el más probable.
+
+```{r escenarios}
+escenarios <- tibble::tibble(respuesta = c(1, 0.75, 0.5, 0.25)) %>%
+  mutate(Respuesta = paste(100 * respuesta, "% del efecto"),
+         Archivo = round(principal$efecto / 100 * vol_1000 * respuesta),
+         Mercado_x4 = round(principal$efecto / 100 * vol_1000 * respuesta * 4),
+         Mercado_x5 = round(principal$efecto / 100 * vol_1000 * respuesta * 5)) %>%
+  select(-respuesta)
+knitr::kable(escenarios, format.args = list(big.mark = "."),
+             caption = "Recetas adicionales por año según cuánto respondan los elegidos")
+```
+
+# 4. Pruebas a la cuenta
+
+## 4.1 Cosas que deberían dar cero (o negativo)
+
+Repite la cuenta principal en situaciones donde sabemos qué esperar.
+
+* **Visita falsa:** con los mismos grupos `011` y `000`, hacemos de cuenta que las visitas empezaron en el mes 5 (meses 1-4 contra 5-8). No hubo visitas: debe dar cerca de 0.
+* **Marcas no promocionadas:** el representante no las presenta: deberían quedar cerca de 0.
+* **Camino inverso:** médicos que **dejaron** de ser visitados (`100`) contra los que siguieron (`111`): debería dar negativo.
+
+```{r pruebas}
+pruebas <- bind_rows(
+  cbind(prueba = "Visita falsa, share total de A", espera = "cerca de 0",
+        did("A", antes = 1:4, despues = 5:8)),
+  cbind(prueba = "Visita falsa, promocionadas", espera = "cerca de 0",
+        did("promo", antes = 1:4, despues = 5:8)),
+  cbind(prueba = "Marcas no promocionadas", espera = "cerca de 0", did("nopromo")),
+  cbind(prueba = "Dejaron de ser visitados (100 vs. 111)", espera = "negativo",
+        did("A", tratado = "100", control = "111"))
+)
+knitr::kable(pruebas, digits = 2, row.names = FALSE, caption = "Pruebas (puntos de share, IC 95 %)")
+```
+
+Las dos visitas falsas y las no promocionadas tienen intervalos que incluyen el 0, y los que dejaron de ser visitados bajan. Son resultados compatibles con un efecto de la visita. Los intervalos son anchos (varios puntos), así que estas pruebas **no descartan** sesgos chicos.
+
+## 4.2 La brecha en el tiempo
+
+Calcula, cada 4 meses, cuánto le lleva de ventaja `011` a `000` en share de A, sin emparejar y emparejado.
+
+```{r brecha, fig.width=9, fig.height=4.5}
+# Ventaja de 011 sobre 000 en un bloque de meses (promedio de las ventajas por casillero)
+brecha <- function(meses, emparejar, fijo = TRUE) {
+  # fijo = qué médicos se miran (por defecto, todos)
+  a <- rowSums(M$A[, meses]); t <- rowSums(M_total[, meses])
+  cas <- if (emparejar) casillero else rep("todos", n_gine)
+  partes <- sapply(unique(cas), function(c) {
+    i1 <- fijo & cas == c & gine$historia == "011" & t > 0
+    i0 <- fijo & cas == c & gine$historia == "000" & t > 0
+    if (!any(i1) || !any(i0)) return(c(0, 0))
+    c(sum(a[i1]) / sum(t[i1]) - sum(a[i0]) / sum(t[i0]), sum(i1))
+  })
+  100 * sum(partes[1, ] * partes[2, ]) / sum(partes[2, ])
+}
+inicios <- seq(1, 29, 4)
+evolucion <- bind_rows(
+  tibble(mes = inicios + 1.5, tipo = "Sin emparejar",
+         valor = sapply(inicios, function(s) brecha(s:(s + 3), FALSE))),
+  tibble(mes = inicios + 1.5, tipo = "Emparejado",
+         valor = sapply(inicios, function(s) brecha(s:(s + 3), TRUE)))
+)
+ggplot(evolucion, aes(mes, valor, color = tipo)) +
+  geom_hline(yintercept = 0, color = "grey60") +
+  geom_vline(xintercept = c(8, 24), linetype = "dashed", color = "grey50") +
+  geom_line(linewidth = 1) + geom_point(size = 2) +
+  labs(title = "Ventaja en share de A de los que empezaron (011) sobre los nunca visitados (000)",
+       x = "Mes (promedio de 4 meses)", y = "Puntos de share", color = NULL) +
+  theme_minimal(base_size = 12) + theme(legend.position = "bottom")
+knitr::kable(pivot_wider(evolucion, names_from = tipo, values_from = valor), digits = 1,
+             caption = "Brecha en puntos (el mes es el centro de cada bloque)")
+```
+
+En el gráfico, los médicos que se miran pueden cambiar de un bloque a otro, porque no todos recetan siempre. Buscamos repetir la brecha emparejada con **los mismos médicos en todos los bloques**: primero los de la cuenta principal y después solo los que recetaron en los ocho bloques.
+
+```{r brecha_fija}
+activos <- sapply(inicios, function(s) rowSums(M_total[, s:(s + 3)]) > 0)
+siempre <- rowSums(activos) == length(inicios)
+principales <- rowSums(M_total[, 1:8]) > 0 & rowSums(M_total[, 25:32]) > 0
+fijas <- tibble(
+  mes = inicios + 1.5,
+  Todos = sapply(inicios, function(s) brecha(s:(s + 3), TRUE)),
+  Cuenta_principal = sapply(inicios, function(s) brecha(s:(s + 3), TRUE, principales)),
+  Activos_siempre = sapply(inicios, function(s) brecha(s:(s + 3), TRUE, siempre))
+)
+knitr::kable(fijas, digits = 1, caption = "Brecha emparejada en puntos, con distintos conjuntos de médicos")
+
+# Estas dos cuentas sortean al azar: se guarda y se repone la semilla para no cambiar los resultados siguientes
+semilla <- .Random.seed
+fija_real  <- did("A", filtro = siempre)
+fija_falsa <- did("A", filtro = siempre, antes = 1:4, despues = 5:8)
+assign(".Random.seed", semilla, envir = globalenv())
+knitr::kable(bind_rows(cbind(cuenta = "Efecto real", fija_real),
+                       cbind(cuenta = "Visita falsa", fija_falsa)),
+             digits = 2, row.names = FALSE, caption = "Solo médicos activos en los ocho bloques (puntos de share)")
+```
+
+La brecha sube también con médicos fijos, así que la subida no se explica por el cambio de quiénes entran. Con los activos en los ocho bloques, el efecto es `r round(fija_real$efecto, 2)` y la visita falsa `r round(fija_falsa$efecto, 2)` (IC 95 %: `r round(fija_falsa$ic_bajo, 2)` a `r round(fija_falsa$ic_alto, 2)`). Antes del mes 8 la brecha es chica comparada con la posterior, aunque no siempre cercana a cero. Pero **sigue subiendo después del mes 24** en lugar de estabilizarse: puede ser un efecto que se acumula o una tendencia propia del grupo que la cuenta no corrige. Además, solo hay dos puntos anteriores a las visitas.
+
+## 4.3 ¿La visita cambia cuánto receta el médico?
+
+La cuenta supone que el volumen total no cambia. Aplicamos la diferencia en diferencias emparejada a las **recetas totales por médico y por mes**, en el período real y en el falso.
+
+```{r volumen}
+did_volumen <- function(antes, despues, B = 1000, m = M_total) {
+  # m = qué recetas se miden (por defecto, las totales)
+  # d = cuánto cambió el promedio mensual de recetas de cada médico
+  d <- rowMeans(m[, despues]) - rowMeans(m[, antes])
+  usar <- which(gine$historia %in% c("000", "011"))
+  calcular <- function(ids) {
+    x <- data.frame(d = d[ids], cas = casillero[ids], tr = gine$historia[ids] == "011")
+    s <- x %>% group_by(cas) %>%
+      summarise(n = sum(tr), dif = mean(d[tr]) - mean(d[!tr]), .groups = "drop") %>%
+      filter(n > 0, is.finite(dif))
+    sum(s$dif * s$n) / sum(s$n)
+  }
+  # Intervalo por bootstrap, igual que antes
+  sorteos <- replicate(B, calcular(sample(usar, replace = TRUE)))
+  data.frame(efecto = calcular(usar), ic_bajo = unname(quantile(sorteos, 0.025)),
+             ic_alto = unname(quantile(sorteos, 0.975)))
+}
+vol_real  <- did_volumen(1:8, 25:32)
+vol_falso <- did_volumen(1:4, 5:8)
+knitr::kable(bind_rows(cbind(periodo = "Real: meses 1-8 vs. 25-32", vol_real),
+                       cbind(periodo = "Falso: meses 1-4 vs. 5-8", vol_falso)),
+             digits = 2, row.names = FALSE,
+             caption = "Cambio extra en recetas totales por médico y por mes (011 vs. 000)")
+```
+
+Frente a médicos parecidos, los que empezaron a ser visitados aumentaron su volumen total (+`r round(vol_real$efecto, 1)` recetas por mes). Pero en el período **falso**, sin visitas, ya crecían un poco más (+`r round(vol_falso$efecto, 1)`; IC 95 %: `r round(vol_falso$ic_bajo, 2)` a `r round(vol_falso$ic_alto, 2)`, no incluye el 0). Es una señal de que el laboratorio pudo haber incorporado médicos que **ya estaban creciendo**. Los datos no permiten separar eso de un posible efecto de la visita sobre el volumen. 
+
+Esta señal aparece en las **recetas totales**. La cuenta principal mide el **share**, y su visita falsa dio un intervalo que incluye el 0 (4.1). Eso ayuda, pero no demuestra que sin visitas los dos grupos habrían evolucionado igual.
+
+## 4.4 La cuenta sin excluir médicos
+
+En lugar del share, comparamoa las **recetas de A por médico y por mes**. Esa cantidad existe aunque el médico no tenga recetas (vale 0), así que entran todos los `011` y `000`. Se repite también en el período falso.
+
+```{r sin_excluir}
+a_real  <- did_volumen(1:8, 25:32, m = M$A)
+a_falso <- did_volumen(1:4, 5:8,   m = M$A)
+knitr::kable(bind_rows(cbind(periodo = "Real: meses 1-8 vs. 25-32", a_real),
+                       cbind(periodo = "Falso: meses 1-4 vs. 5-8", a_falso)),
+             digits = 2, row.names = FALSE,
+             caption = "Cambio extra en recetas de A por médico y por mes (011 vs. 000, todos los médicos)")
+```
+
+Incluyendo a todos, los incorporados suman +`r round(a_real$efecto, 2)` recetas de A por médico y por mes (IC 95 %: `r round(a_real$ic_bajo, 2)` a `r round(a_real$ic_alto, 2)`): el signo coincide con el de la cuenta principal. Pero en el período falso ya da +`r round(a_falso$efecto, 2)` (IC 95 %: `r round(a_falso$ic_bajo, 2)` a `r round(a_falso$ic_alto, 2)`), cuando debería dar 0. Esta cifra **no se compara** con los puntos de share ni se usa para proyectar: mezcla el cambio de share con el cambio de volumen total, que ya venía distinto entre los grupos.
+
+# 5. Supuestos
+
+| Supuesto | Qué hay que creer | ¿Se pudo revisar? |
+|:--|:--|:--|
+| Tendencias paralelas | Sin visitas, `011` habría cambiado igual que médicos parecidos de `000` | En parte: visita falsa y brecha antes del mes 8 |
+| Afinidad estable | El gusto previo por A no cambia en el tiempo | No |
+| Exclusiones inocuas | Quedarse sin recetas en un período no depende de la visita | En parte: cuenta sin excluir (4.4) |
+| Volumen estable | Las recetas del último año valen para el próximo y la visita no las mueve | Se revisó y hay señales en contra, también antes de las visitas (4.3) |
+| Efecto trasladable | Los 1.000 elegidos responden como `011` | Hay diferencias de volumen previo (3.4); escenarios en 3.5 |
+| Efecto que llega y dura | Se alcanza dentro del año y se mantiene | En parte: la brecha no se estabiliza |
+| Representantes nuevos | Visitan igual que los actuales | No |
+| Sin derrames | Visitar a un médico no cambia las recetas de otros | No |
+| Muestra estable | El archivo registra siempre la misma proporción del mercado | No |
+
+# 6. Conclusión
+
+1. En médicos comparables, empezar a visitar se asocia con **+`r round(principal$efecto, 1)` puntos de share de A** (IC 95 %: `r round(principal$ic_bajo, 1)` a `r round(principal$ic_alto, 1)`); en las marcas promocionadas, +`r round(efecto_promo$efecto, 1)`. Leerlo como efecto causal depende de los supuestos de la sección 5; en particular, los médicos incorporados ya mostraban más crecimiento de volumen (4.3). Además, se midió en médicos con recetas en los dos períodos.
+2. Para los 1.000 médicos recomendados serían unas **`r num(tabla_ganancia$Estimacion_anual[1])` recetas más por año en el archivo** (`r num(tabla_ganancia$Estimacion_anual[2])` a `r num(tabla_ganancia$Estimacion_anual[3])` en el mercado), con un intervalo amplio. Si los elegidos respondieran la mitad, serían unas `r num(escenarios$Archivo[3])` en el archivo.
+3. Estos datos estiman **recetas, no rentabilidad**: para saber si los 5 representantes se pagan faltan su costo y la ganancia por receta.
+4. Antes de contratar a los 5, conviene una **prueba piloto**: sortear una parte de los médicos de la lista para visitarlos y comparar con el resto. Eso mediría el efecto sin depender de la mayoría de estos supuestos.
+
+```{r sesion, echo=FALSE}
+cat("Ejecutado con", R.version.string, "| dplyr", as.character(packageVersion("dplyr")),
+    "| ggplot2", as.character(packageVersion("ggplot2")), "| semilla 2026")
+```
